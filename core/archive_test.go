@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/samc1213/gtfs-analyze/config"
+	"github.com/samc1213/gtfs-analyze/gtfs_realtime"
 	"github.com/samc1213/gtfs-analyze/log"
 	"github.com/samc1213/gtfs-analyze/model"
 	"github.com/stretchr/testify/assert"
@@ -98,7 +101,7 @@ func TestArchiveRtSnapshotSkipsDuplicates(t *testing.T) {
 	// The same snapshot fetched again is skipped
 	require.NoError(t, archiveRtSnapshot(ctx, logger, archive, feed, body, message, fetchedAt.Add(30*time.Second)))
 	files := archivedFiles(t, archive.Root)
-	require.Equal(t, []string{"rtd/vehicle_positions/2023/05/23/20230523T175317Z.pb.gz"}, files)
+	require.Equal(t, []string{"rtd/vehicle_positions/2023/05/23/20230523T175317Z_" + contentHash(body) + ".pb.gz"}, files)
 	assert.Equal(t, body, gunzipFile(t, filepath.Join(archive.Root, files[0])))
 
 	// A newer snapshot is archived
@@ -114,7 +117,51 @@ func TestArchiveRtSnapshotSkipsDuplicates(t *testing.T) {
 	require.NoError(t, archiveRtSnapshot(ctx, logger, archive, feed, garbage, nil, fetchedAt.Add(30*time.Second)))
 	files = archivedFiles(t, archive.Root)
 	assert.Len(t, files, 3)
-	assert.Contains(t, files, "rtd/vehicle_positions/2026/11/24/20261124T230000Z.invalid.gz")
+	assert.Contains(t, files, "rtd/vehicle_positions/2026/11/24/20261124T230000Z_"+contentHash(garbage)+".invalid.gz")
+}
+
+// Changed contents are archived even when the publisher didn't move the header timestamp,
+// without overwriting the earlier snapshot, and each distinct snapshot is kept once
+func TestArchiveRtSnapshotKeepsChangesWithTheSameTimestamp(t *testing.T) {
+	archive := &DirArchive{Root: t.TempDir()}
+	ctx := context.Background()
+	logger := log.New(log.Silent)
+	feed := &rtFeed{name: "rtd/vehicle_positions"}
+	fetchedAt := time.Date(2026, 11, 24, 23, 0, 0, 0, time.UTC)
+
+	body, err := os.ReadFile(path.Join(getTestFilesPath(), "VehiclePosition_RTD_2023_05_23.pb"))
+	require.NoError(t, err)
+	first, err := ParseRtFeed(body)
+	require.NoError(t, err)
+
+	// Same header timestamp, one entity fewer
+	changed := proto.Clone(first).(*gtfs_realtime.FeedMessage)
+	changed.Entity = changed.Entity[1:]
+	changedBody, err := proto.Marshal(changed)
+	require.NoError(t, err)
+
+	require.NoError(t, archiveRtSnapshot(ctx, logger, archive, feed, body, first, fetchedAt))
+	require.NoError(t, archiveRtSnapshot(ctx, logger, archive, feed, changedBody, changed, fetchedAt))
+	files := archivedFiles(t, archive.Root)
+	require.Len(t, files, 2)
+	firstKey := "rtd/vehicle_positions/2023/05/23/20230523T175317Z_" + contentHash(body) + ".pb.gz"
+	changedKey := "rtd/vehicle_positions/2023/05/23/20230523T175317Z_" + contentHash(changedBody) + ".pb.gz"
+	assert.ElementsMatch(t, []string{firstKey, changedKey}, files)
+	assert.Equal(t, body, gunzipFile(t, filepath.Join(archive.Root, firstKey)))
+	assert.Equal(t, changedBody, gunzipFile(t, filepath.Join(archive.Root, changedKey)))
+
+	// The feed flapping back to the first snapshot, or both snapshots fetched again after
+	// a restart, adds nothing
+	require.NoError(t, archiveRtSnapshot(ctx, logger, archive, feed, body, first, fetchedAt))
+	restarted := &rtFeed{name: "rtd/vehicle_positions"}
+	require.NoError(t, archiveRtSnapshot(ctx, logger, archive, restarted, changedBody, changed, fetchedAt))
+	assert.Equal(t, files, archivedFiles(t, archive.Root))
+}
+
+// contentHash is the short content hash in realtime archive file names
+func contentHash(body []byte) string {
+	hash := sha256.Sum256(body)
+	return hex.EncodeToString(hash[:8])
 }
 
 func testAgency(id string, feeds ...config.Feed) config.Agency {

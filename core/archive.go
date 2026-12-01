@@ -14,7 +14,7 @@ import (
 
 // Archive stores raw feed downloads, the source of truth that the database can be
 // rebuilt from. Keys are slash-separated paths such as
-// "rtd/trip_updates/2026/11/24/20261124T233005Z.pb.gz". Implementations must make Put
+// "rtd/trip_updates/2026/11/24/20261124T233005Z_3dd83715384f082b.pb.gz". Implementations must make Put
 // atomic: a reader never sees a partially written object.
 //
 // DirArchive stores objects on the local filesystem; an object-storage (S3, R2, GCS)
@@ -81,15 +81,16 @@ func (r readerWithContext) Read(p []byte) (int, error) {
 	return r.reader.Read(p)
 }
 
-// rtArchiveKey names a realtime snapshot by feed (<agency>/<feed>) and UTC time.
+// rtArchiveKey names a realtime snapshot by feed (<agency>/<feed>), UTC time and a short
+// hex hash of its contents, e.g. "rtd/alerts/2026/11/24/20261124T233005Z_3dd83715384f082b.pb.gz".
 // Snapshots that couldn't be parsed are kept (to debug feed problems) under a different extension.
-func rtArchiveKey(feedKey string, snapshotTime time.Time, valid bool) string {
+func rtArchiveKey(feedKey string, snapshotTime time.Time, valid bool, contentHash string) string {
 	snapshotTime = snapshotTime.UTC()
 	extension := ".pb.gz"
 	if !valid {
 		extension = ".invalid.gz"
 	}
-	return fmt.Sprintf("%s/%s/%s%s", feedKey, snapshotTime.Format("2006/01/02"), snapshotTime.Format("20060102T150405Z"), extension)
+	return fmt.Sprintf("%s/%s/%s_%s%s", feedKey, snapshotTime.Format("2006/01/02"), snapshotTime.Format("20060102T150405Z"), contentHash, extension)
 }
 
 var unsafeKeyCharacters = regexp.MustCompile(`[^A-Za-z0-9._-]+`)

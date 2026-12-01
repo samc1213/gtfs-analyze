@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -293,9 +294,8 @@ type rtFeed struct {
 	url     string
 	tracker *RtFeedTracker
 
-	// The last archived snapshot, so an unchanged feed isn't archived again on every poll
-	lastArchivedTimestamp uint64
-	lastArchivedHash      [sha256.Size]byte
+	// Hash of the last archived snapshot, so an unchanged feed isn't archived again on every poll
+	lastArchivedHash [sha256.Size]byte
 }
 
 func storeRtGtfs(ctx context.Context, logger log.Interface, client *http.Client, feed *rtFeed, targets *storeTargets) error {
@@ -345,21 +345,34 @@ func storeRtGtfs(ctx context.Context, logger log.Interface, client *http.Client,
 	return nil
 }
 
-// archiveRtSnapshot gzips and archives a raw realtime download, unless it is the same
-// snapshot as the last one archived. message is nil if body couldn't be parsed.
+// archiveRtSnapshot gzips and archives a raw realtime download, unless its bytes are the
+// same as the last one archived. message is nil if body couldn't be parsed.
+//
+// Any change to the bytes is archived, even if the header timestamp didn't move: the
+// archive is the source of truth, and publishers don't all update the timestamp reliably.
 func archiveRtSnapshot(ctx context.Context, logger log.Interface, archive Archive, feed *rtFeed, body []byte, message *gtfs_realtime.FeedMessage, fetchedAt time.Time) error {
 	hash := sha256.Sum256(body)
-	messageTimestamp := message.GetHeader().GetTimestamp()
-	if hash == feed.lastArchivedHash || (messageTimestamp != 0 && messageTimestamp <= feed.lastArchivedTimestamp) {
+	if hash == feed.lastArchivedHash {
 		return nil
 	}
 
 	// Name the file by the feed's own timestamp when there is one, else by when we fetched it
 	snapshotTime := fetchedAt
-	if messageTimestamp != 0 {
+	if messageTimestamp := message.GetHeader().GetTimestamp(); messageTimestamp != 0 {
 		snapshotTime = time.Unix(int64(messageTimestamp), 0)
 	}
-	key := rtArchiveKey(feed.name, snapshotTime, message != nil)
+	// The content hash in the name keeps apart different snapshots with the same timestamp,
+	// and makes archiving idempotent: a snapshot seen before (after a restart, or a feed
+	// flapping between two versions) is already there under the same name.
+	key := rtArchiveKey(feed.name, snapshotTime, message != nil, hex.EncodeToString(hash[:8]))
+	exists, err := archive.Exists(ctx, key)
+	if err != nil {
+		return err
+	}
+	if exists {
+		feed.lastArchivedHash = hash
+		return nil
+	}
 
 	compressed, err := gzipBytes(body)
 	if err != nil {
@@ -371,9 +384,6 @@ func archiveRtSnapshot(ctx context.Context, logger log.Interface, archive Archiv
 	logger.Debug("%s: archived %s (%d bytes)", feed.name, key, compressed.Len())
 
 	feed.lastArchivedHash = hash
-	if messageTimestamp > feed.lastArchivedTimestamp {
-		feed.lastArchivedTimestamp = messageTimestamp
-	}
 	return nil
 }
 
